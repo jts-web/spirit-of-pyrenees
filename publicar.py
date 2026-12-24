@@ -1,0 +1,325 @@
+"""
+Spirit of Pyrenees - publicador automàtic d'Instagram.
+
+Cada execució:
+  1. Llegeix les últimes publicacions del compte (textos i imatges) per mantenir
+     la coherència del feed i no repetir temes.
+  2. Demana a Gemini (nivell gratuït) un tema nou, el text en català, el text
+     alternatiu i la descripció de la imatge.
+  3. Genera la imatge amb FLUX a Cloudflare Workers AI (nivell gratuït) o,
+     si no hi ha compte de Cloudflare, amb Pollinations (gratuït, sense clau).
+  4. Desa la imatge al repositori (URL pública) i la publica a Instagram,
+     marcada com a contingut generat amb IA.
+
+Variables d'entorn (secrets de GitHub):
+  GEMINI_API_KEY, IG_ACCESS_TOKEN, IG_USER_ID
+  CF_ACCOUNT_ID, CF_API_TOKEN   (recomanats; si falten s'usa Pollinations)
+Opcionals:
+  PUBLICAR=false        -> fa-ho tot menys publicar (mode prova)
+  IMATGE_BASE_URL       -> URL pública on es veu la carpeta imatges/
+  GEMINI_MODEL, CF_IMAGE_MODEL, IG_API_VERSION
+"""
+
+import base64
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+from PIL import Image
+
+ARREL = Path(__file__).resolve().parent
+CARPETA_IMATGES = ARREL / "imatges"
+HISTORIAL = ARREL / "historial.json"
+ESTIL = ARREL / "estil.md"
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
+CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-1-schnell"
+IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
+# graph.facebook.com para el inicio de sesión unificado (por defecto);
+# graph.instagram.com si la app usa el inicio de sesión de Instagram antiguo.
+IG_API_HOST = os.getenv("IG_API_HOST") or "graph.facebook.com"
+IG_HOST = f"https://{IG_API_HOST}/{IG_API_VERSION}"
+PUBLICAR = os.getenv("PUBLICAR", "true").lower() == "true"
+
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- Instagram
+
+def ig_get(path, **params):
+    params["access_token"] = os.environ["IG_ACCESS_TOKEN"]
+    r = requests.get(f"{IG_HOST}/{path}", params=params, timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"Instagram GET {path}: {r.status_code} {r.text}")
+    return r.json()
+
+
+def ig_post(path, **data):
+    data["access_token"] = os.environ["IG_ACCESS_TOKEN"]
+    r = requests.post(f"{IG_HOST}/{path}", data=data, timeout=120)
+    if r.status_code != 200:
+        raise RuntimeError(f"Instagram POST {path}: {r.status_code} {r.text}")
+    return r.json()
+
+
+def llegir_feed(n=12):
+    """Últimes publicacions del compte: text i URL de la imatge."""
+    try:
+        dades = ig_get(
+            f"{os.environ['IG_USER_ID']}/media",
+            fields="caption,media_type,media_url,thumbnail_url,timestamp",
+            limit=n,
+        )
+        return dades.get("data", [])
+    except Exception as e:  # el sistema continua encara que no pugui llegir el feed
+        log(f"Avís: no s'ha pogut llegir el feed ({e})")
+        return []
+
+
+def publicar_instagram(url_imatge, text, alt_text):
+    contenidor = ig_post(
+        f"{os.environ['IG_USER_ID']}/media",
+        image_url=url_imatge,
+        caption=text,
+        alt_text=alt_text,
+        is_ai_generated="true",  # etiqueta oficial "Info d'IA" d'Instagram
+    )["id"]
+    log(f"Contenidor creat: {contenidor}")
+
+    for _ in range(30):  # espera fins que Instagram ha processat la imatge
+        estat = ig_get(contenidor, fields="status_code").get("status_code")
+        if estat == "FINISHED":
+            break
+        if estat in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram ha rebutjat la imatge (estat {estat})")
+        time.sleep(5)
+    else:
+        raise RuntimeError("Instagram no ha acabat de processar la imatge a temps")
+
+    return ig_post(f"{os.environ['IG_USER_ID']}/media_publish", creation_id=contenidor)["id"]
+
+
+def renovar_token():
+    """Els tokens duren 60 dies; renovar-los a cada execució els manté vius."""
+    try:
+        r = requests.get(
+            "https://graph.instagram.com/refresh_access_token",
+            params={"grant_type": "ig_refresh_token",
+                    "access_token": os.environ["IG_ACCESS_TOKEN"]},
+            timeout=60,
+        )
+        nou = r.json().get("access_token")
+        if nou and nou != os.environ["IG_ACCESS_TOKEN"]:
+            os.environ["IG_ACCESS_TOKEN"] = nou
+            if os.getenv("GH_TOKEN_SECRETS"):  # actualitza el secret de GitHub si es pot
+                subprocess.run(["gh", "secret", "set", "IG_ACCESS_TOKEN", "--body", nou],
+                               check=True, env={**os.environ, "GH_TOKEN": os.environ["GH_TOKEN_SECRETS"]})
+                log("Token d'Instagram renovat i desat")
+            else:
+                log("Token renovat (afegeix GH_TOKEN_SECRETS per desar-lo automàticament)")
+    except Exception as e:
+        log(f"Avís: no s'ha pogut renovar el token ({e})")
+
+
+# ---------------------------------------------------------------- Text (Gemini)
+
+INSTRUCCIONS = """Ets la persona que porta el compte d'Instagram "Spirit of Pyrenees", \
+un compte de divulgació sobre cavalls, natura i el Pirineu, escrit sempre en català.
+
+GUIA D'ESTIL DEL COMPTE:
+{estil}
+
+TEMES JA PUBLICATS (no els repeteixis ni en facis variants massa semblants):
+{temes}
+
+TEXTOS RECENTS DEL FEED (imita'n el to i la llargada si n'hi ha):
+{textos}
+
+Prepara la propera publicació. Ha de girar al voltant dels cavalls (raça, comportament, \
+cura, història, relació amb la muntanya, ramaderia extensiva, etc.), connectats amb la \
+natura i el Pirineu sempre que es pugui.
+
+Regles:
+- Català correcte i natural, ortografia normativa.
+- Només dades que siguin coneixement ben establert. Si no n'estàs segur, no posis xifres.
+- No presentis la imatge com una foto real d'un lloc o d'un animal concret.
+- Text de 60 a 150 paraules, amb un ganxo a la primera línia, 1-3 emojis com a màxim, \
+una pregunta final per fomentar comentaris i 4-6 hashtags al final.
+- La imatge ha de ser coherent amb l'estil visual del feed. Si et passo imatges recents, \
+descriu-ne l'estil (llum, colors, enquadrament, si és foto o il·lustració) i segueix-lo.
+- Res de text, logotips ni marques d'aigua dins la imatge.
+
+Respon NOMÉS amb un JSON vàlid amb aquestes claus:
+{{"tema": "tema en 3-6 paraules",
+  "text": "text complet de la publicació amb hashtags",
+  "alt_text": "descripció breu de la imatge en català per a persones cegues",
+  "prompt_imatge": "descripció detallada de la imatge en anglès, amb estil, llum, \
+enquadrament quadrat i sense text"}}"""
+
+
+def preparar_contingut(feed, historial):
+    estil = ESTIL.read_text(encoding="utf-8") if ESTIL.exists() else "(sense guia)"
+    temes = "\n".join(f"- {h['tema']}" for h in historial[-60:]) or "(cap)"
+    textos = "\n---\n".join((p.get("caption") or "")[:600] for p in feed[:6]) or "(cap)"
+
+    parts = [{"text": INSTRUCCIONS.format(estil=estil, temes=temes, textos=textos)}]
+    for p in feed[:4]:  # imatges recents perquè Gemini en vegi l'estil
+        url = p.get("media_url") or p.get("thumbnail_url")
+        if not url:
+            continue
+        try:
+            r = requests.get(url, timeout=30)
+            r.raise_for_status()
+            parts.append({"inline_data": {"mime_type": "image/jpeg",
+                                          "data": base64.b64encode(r.content).decode()}})
+        except Exception as e:
+            log(f"Avís: no s'ha pogut baixar una imatge del feed ({e})")
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    cos = {"contents": [{"role": "user", "parts": parts}],
+           "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9}}
+    for intent in range(3):  # el nivell gratuït pot donar 429 o 503 puntualment
+        r = requests.post(url, json=cos, timeout=120,
+                          headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        if r.status_code == 200:
+            break
+        log(f"Gemini {r.status_code}, reintent en 30 s")
+        time.sleep(30)
+    else:
+        raise RuntimeError(f"Gemini: {r.status_code} {r.text}")
+
+    brut = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+    coincidencia = re.search(r"\{.*\}", brut, re.S)
+    if not coincidencia:
+        raise RuntimeError(f"Gemini no ha retornat JSON:\n{brut}")
+    dades = json.loads(coincidencia.group(0))
+    for clau in ("tema", "text", "alt_text", "prompt_imatge"):
+        if not dades.get(clau):
+            raise RuntimeError(f"Falta '{clau}' a la resposta de Gemini")
+    return dades
+
+
+# ---------------------------------------------------------------- Imatge
+
+def generar_imatge(prompt, desti):
+    if os.getenv("CF_ACCOUNT_ID") and os.getenv("CF_API_TOKEN"):
+        r = requests.post(
+            f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}/ai/run/{CF_IMAGE_MODEL}",
+            headers={"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"},
+            json={"prompt": prompt, "steps": 8}, timeout=180,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Cloudflare: {r.status_code} {r.text}")
+        dades_img = base64.b64decode(r.json()["result"]["image"])
+    else:
+        log("Sense compte de Cloudflare: s'usa Pollinations")
+        r = requests.get(
+            "https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt),
+            params={"width": 1080, "height": 1350, "nologo": "true", "model": "flux",
+                    "seed": int(time.time()) % 100000},
+            timeout=300,
+        )
+        if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image"):
+            raise RuntimeError(f"Pollinations: {r.status_code} {r.text[:300]}")
+        dades_img = r.content
+
+    img = Image.open(io.BytesIO(dades_img)).convert("RGB")
+    retallar_4_5(img).save(desti, "JPEG", quality=92)
+    return desti
+
+
+def retallar_4_5(img):
+    """Instagram no accepta imatges més verticals que 4:5."""
+    w, h = img.size
+    alt_objectiu = int(w * 5 / 4)
+    if h > alt_objectiu:
+        dalt = (h - alt_objectiu) // 2
+        img = img.crop((0, dalt, w, dalt + alt_objectiu))
+    return img
+
+
+def url_publica(fitxer):
+    base = os.getenv("IMATGE_BASE_URL")
+    if not base:
+        repo = os.environ["GITHUB_REPOSITORY"]  # p. ex. usuari/spirit-of-pyrenees
+        branca = os.getenv("GITHUB_REF_NAME", "main")
+        base = f"https://raw.githubusercontent.com/{repo}/{branca}/imatges"
+    return f"{base.rstrip('/')}/{fitxer.name}"
+
+
+def pujar_al_repositori(fitxers, missatge):
+    if not os.getenv("GITHUB_ACTIONS"):
+        log("Fora de GitHub Actions: no es fa commit")
+        return
+    subprocess.run(["git", "config", "user.name", "spirit-bot"], check=True)
+    subprocess.run(["git", "config", "user.email", "bot@users.noreply.github.com"], check=True)
+    subprocess.run(["git", "add", *map(str, fitxers)], check=True)
+    subprocess.run(["git", "commit", "-m", missatge], check=True)
+    subprocess.run(["git", "push"], check=True)
+
+
+def esperar_url(url, intents=12):
+    for _ in range(intents):
+        r = requests.head(url, timeout=30, allow_redirects=True)
+        if r.status_code == 200:
+            return
+        time.sleep(5)
+    raise RuntimeError(f"La imatge no és accessible públicament: {url}")
+
+
+# ---------------------------------------------------------------- Principal
+
+def main():
+    historial = json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
+    CARPETA_IMATGES.mkdir(exist_ok=True)
+
+    if PUBLICAR and IG_API_HOST == "graph.instagram.com":  # solo los tokens de Instagram Login caducan a 60 días
+        renovar_token()
+    feed = llegir_feed() if os.getenv("IG_ACCESS_TOKEN") else []
+    log(f"Publicacions del feed llegides: {len(feed)}")
+
+    dades = preparar_contingut(feed, historial)
+    log(f"Tema: {dades['tema']}")
+
+    marca = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    fitxer = CARPETA_IMATGES / f"{marca}.jpg"
+    generar_imatge(dades["prompt_imatge"], fitxer)
+    log(f"Imatge generada: {fitxer.name}")
+
+    entrada = {"data": marca, "tema": dades["tema"], "text": dades["text"],
+               "alt_text": dades["alt_text"], "prompt_imatge": dades["prompt_imatge"],
+               "imatge": f"imatges/{fitxer.name}", "publicat": False}
+    historial.append(entrada)
+    HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if not PUBLICAR:
+        log("MODE PROVA: no es publica. Text generat:\n\n" + dades["text"])
+        pujar_al_repositori([fitxer, HISTORIAL], f"Prova: {dades['tema']}")
+        return
+
+    pujar_al_repositori([fitxer, HISTORIAL], f"Imatge: {dades['tema']}")
+    url = url_publica(fitxer)
+    esperar_url(url)
+    media_id = publicar_instagram(url, dades["text"], dades["alt_text"])
+    log(f"Publicat a Instagram: {media_id}")
+
+    entrada.update(publicat=True, media_id=media_id)
+    HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
+    pujar_al_repositori([HISTORIAL], f"Publicat: {dades['tema']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log(f"ERROR: {e}")
+        sys.exit(1)
