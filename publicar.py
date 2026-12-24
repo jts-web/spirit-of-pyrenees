@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ARREL = Path(__file__).resolve().parent
 CARPETA_IMATGES = ARREL / "imatges"
@@ -154,21 +154,29 @@ Regles:
 - Català correcte i natural, ortografia normativa.
 - Només dades que siguin coneixement ben establert. Si no n'estàs segur, no posis xifres.
 - No presentis la imatge com una foto real d'un lloc o d'un animal concret.
-- Text de 60 a 150 paraules, amb un ganxo a la primera línia, 1-3 emojis com a màxim, \
-una pregunta final per fomentar comentaris i 4-6 hashtags al final.
-- La imatge ha de ser coherent amb l'estil visual del feed. Si et passo imatges recents, \
-descriu-ne l'estil (llum, colors, enquadrament, si és foto o il·lustració) i segueix-lo.
+- Text MOLT SINTÈTIC: 2 o 3 frases curtes, 40 paraules com a màxim. Una sola idea o \
+dada interessant, dita de manera directa. Cap introducció ni farciment. 1 emoji com a \
+màxim. SENSE HASHTAGS: no posis cap paraula amb #.
+- La imatge ha de semblar una FOTOGRAFIA REAL feta per un fotògraf de natura, mai una \
+il·lustració ni una imatge "perfecta". Si et passo imatges recents del feed, segueix-ne \
+la llum, els colors i l'enquadrament.
+- A prompt_imatge escriu-ho com la fitxa d'una foto real: escena senzilla i creïble, \
+llum natural concreta (boira, cel ennuvolat, sol baix), i detalls de càmera, per exemple \
+"shot on Canon EOS R5 with a 70-200mm lens at f/4, natural light, documentary wildlife \
+photography, subtle film grain, true-to-life muted colors, slight imperfections, \
+mud and dust on the coat". Evita paraules com "epic", "stunning", "magical", "fantasy", \
+"cinematic", "HDR" o "hyper-detailed", que fan que sembli artificial.
 - Res de text, logotips ni marques d'aigua dins la imatge.
 - Els generadors d'imatges sovint deformen els cavalls (potes de més, caps estranys). \
 Per evitar-ho, a prompt_imatge: com a màxim 1-3 cavalls; preferiblement de cos sencer, \
 de perfil o tres quarts, a distància mitjana o llunyana dins el paisatge; postures \
 senzilles (pasturant, dempeus, caminant); res de primers plans de cares, cavalls \
-encavalcats, salts ni grups grans. Inclou sempre: "photorealistic, anatomically correct \
-horse, four legs, natural proportions, realistic hooves and mane".
+encavalcats, salts ni grups grans. Inclou sempre: "anatomically correct horse, four legs, \
+natural proportions, realistic hooves and mane".
 
 Respon NOMÉS amb un JSON vàlid amb aquestes claus:
 {{"tema": "tema en 3-6 paraules",
-  "text": "text complet de la publicació amb hashtags",
+  "text": "text complet de la publicació, sense hashtags",
   "alt_text": "descripció breu de la imatge en català per a persones cegues",
   "prompt_imatge": "descripció detallada de la imatge en anglès, amb estil, llum, \
 enquadrament vertical 4:5 i sense text"}}"""
@@ -213,7 +221,20 @@ def preparar_contingut(feed, historial):
     for clau in ("tema", "text", "alt_text", "prompt_imatge"):
         if not dades.get(clau):
             raise RuntimeError(f"Falta '{clau}' a la resposta de Gemini")
+    dades["text"] = treure_hashtags(dades["text"])
     return dades
+
+
+def treure_hashtags(text):
+    """Treu les línies fetes només de hashtags; dins una frase, deixa la paraula sense #."""
+    linies = []
+    for l in text.splitlines():
+        sense = re.sub(r"(?<!\w)#\w+", "", l).strip()
+        if l.strip() and not sense:
+            continue  # línia només de hashtags
+        l = re.sub(r"(\s*#\w+)+\s*$", "", l)  # hashtags enganxats al final de la frase
+        linies.append(re.sub(r"(?<!\w)#(\w)", r"\1", l).rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(linies)).strip()
 
 
 # ---------------------------------------------------------------- Imatge
@@ -234,7 +255,8 @@ def generar_imatge(prompt, desti):
         dades_img = r.content
 
     img = Image.open(io.BytesIO(dades_img)).convert("RGB")
-    retallar_4_5(img).save(desti, "JPEG", quality=92)
+    img = acabat_fotografic(retallar_4_5(img))
+    img.save(desti, "JPEG", quality=90)  # sense metadades de l'origen
     return desti
 
 
@@ -251,7 +273,7 @@ def imatge_cloudflare(prompt):
         return base64.b64decode((dades.get("result") or dades)["image"])
 
     try:  # FLUX.2: millor anatomia i realisme; rep les dades en multipart
-        camps = {"prompt": prompt, "width": "1024", "height": "1280", "steps": "20"}
+        camps = {"prompt": prompt, "width": "1024", "height": "1280", "steps": "28"}
         r = requests.post(base + CF_IMAGE_MODEL, headers=cap, timeout=300,
                           files={k: (None, v) for k, v in camps.items()})
         return extreu(r)
@@ -260,6 +282,12 @@ def imatge_cloudflare(prompt):
     r = requests.post(base + CF_MODEL_RESERVA, headers=cap, timeout=180,
                       json={"prompt": prompt, "steps": 8})
     return extreu(r)
+
+
+def acabat_fotografic(img):
+    """Gra molt suau, com el d'una càmera: treu l'aspecte massa llis de les imatges generades."""
+    soroll = Image.effect_noise(img.size, 40).filter(ImageFilter.GaussianBlur(0.6)).convert("RGB")
+    return Image.blend(img, soroll, 0.035)
 
 
 def retallar_4_5(img):
@@ -309,6 +337,10 @@ def main():
             os.environ[clau] = os.environ[clau].strip()
     historial = json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
     CARPETA_IMATGES.mkdir(exist_ok=True)
+    # La descàrrega de GitHub inclou totes les imatges de la carpeta: s'esborren les
+    # antigues només d'aquesta còpia de treball (al repositori es mantenen).
+    for antiga in CARPETA_IMATGES.glob("*.jpg"):
+        antiga.unlink()
 
     if PUBLICAR and IG_API_HOST == "graph.instagram.com":  # solo los tokens de Instagram Login caducan a 60 días
         renovar_token()
