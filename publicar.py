@@ -40,13 +40,15 @@ HISTORIAL = ARREL / "historial.json"
 ESTIL = ARREL / "estil.md"
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
-CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-1-schnell"
+CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-dev"
+CF_MODEL_RESERVA = "@cf/black-forest-labs/flux-1-schnell"
 IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
 # graph.facebook.com para el inicio de sesión unificado (por defecto);
 # graph.instagram.com si la app usa el inicio de sesión de Instagram antiguo.
 IG_API_HOST = os.getenv("IG_API_HOST") or "graph.facebook.com"
 IG_HOST = f"https://{IG_API_HOST}/{IG_API_VERSION}"
 PUBLICAR = os.getenv("PUBLICAR", "true").lower() == "true"
+ETIQUETA_IA = (os.getenv("ETIQUETA_IA") or "false").lower() == "true"
 
 
 def log(msg):
@@ -91,7 +93,7 @@ def publicar_instagram(url_imatge, text, alt_text):
         image_url=url_imatge,
         caption=text,
         alt_text=alt_text,
-        is_ai_generated="true",  # etiqueta oficial "Info d'IA" d'Instagram
+        **({"is_ai_generated": "true"} if ETIQUETA_IA else {}),  # etiqueta "Info d'IA"
     )["id"]
     log(f"Contenidor creat: {contenidor}")
 
@@ -157,13 +159,19 @@ una pregunta final per fomentar comentaris i 4-6 hashtags al final.
 - La imatge ha de ser coherent amb l'estil visual del feed. Si et passo imatges recents, \
 descriu-ne l'estil (llum, colors, enquadrament, si és foto o il·lustració) i segueix-lo.
 - Res de text, logotips ni marques d'aigua dins la imatge.
+- Els generadors d'imatges sovint deformen els cavalls (potes de més, caps estranys). \
+Per evitar-ho, a prompt_imatge: com a màxim 1-3 cavalls; preferiblement de cos sencer, \
+de perfil o tres quarts, a distància mitjana o llunyana dins el paisatge; postures \
+senzilles (pasturant, dempeus, caminant); res de primers plans de cares, cavalls \
+encavalcats, salts ni grups grans. Inclou sempre: "photorealistic, anatomically correct \
+horse, four legs, natural proportions, realistic hooves and mane".
 
 Respon NOMÉS amb un JSON vàlid amb aquestes claus:
 {{"tema": "tema en 3-6 paraules",
   "text": "text complet de la publicació amb hashtags",
   "alt_text": "descripció breu de la imatge en català per a persones cegues",
   "prompt_imatge": "descripció detallada de la imatge en anglès, amb estil, llum, \
-enquadrament quadrat i sense text"}}"""
+enquadrament vertical 4:5 i sense text"}}"""
 
 
 def preparar_contingut(feed, historial):
@@ -212,14 +220,7 @@ def preparar_contingut(feed, historial):
 
 def generar_imatge(prompt, desti):
     if os.getenv("CF_ACCOUNT_ID") and os.getenv("CF_API_TOKEN"):
-        r = requests.post(
-            f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}/ai/run/{CF_IMAGE_MODEL}",
-            headers={"Authorization": f"Bearer {os.environ['CF_API_TOKEN']}"},
-            json={"prompt": prompt, "steps": 8}, timeout=180,
-        )
-        if r.status_code != 200:
-            raise RuntimeError(f"Cloudflare: {r.status_code} {r.text}")
-        dades_img = base64.b64decode(r.json()["result"]["image"])
+        dades_img = imatge_cloudflare(prompt)
     else:
         log("Sense compte de Cloudflare: s'usa Pollinations")
         r = requests.get(
@@ -235,6 +236,30 @@ def generar_imatge(prompt, desti):
     img = Image.open(io.BytesIO(dades_img)).convert("RGB")
     retallar_4_5(img).save(desti, "JPEG", quality=92)
     return desti
+
+
+def imatge_cloudflare(prompt):
+    base = f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID'].strip()}/ai/run/"
+    cap = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN'].strip()}"}
+
+    def extreu(r):
+        if r.status_code != 200:
+            raise RuntimeError(f"{r.status_code} {r.text[:300]}")
+        if r.headers.get("content-type", "").startswith("image"):
+            return r.content
+        dades = r.json()
+        return base64.b64decode((dades.get("result") or dades)["image"])
+
+    try:  # FLUX.2: millor anatomia i realisme; rep les dades en multipart
+        camps = {"prompt": prompt, "width": "1024", "height": "1280", "steps": "20"}
+        r = requests.post(base + CF_IMAGE_MODEL, headers=cap, timeout=300,
+                          files={k: (None, v) for k, v in camps.items()})
+        return extreu(r)
+    except Exception as e:
+        log(f"Avís: {CF_IMAGE_MODEL} ha fallat ({e}); s'usa {CF_MODEL_RESERVA}")
+    r = requests.post(base + CF_MODEL_RESERVA, headers=cap, timeout=180,
+                      json={"prompt": prompt, "steps": 8})
+    return extreu(r)
 
 
 def retallar_4_5(img):
@@ -279,6 +304,9 @@ def esperar_url(url, intents=12):
 # ---------------------------------------------------------------- Principal
 
 def main():
+    for clau in ("GEMINI_API_KEY", "IG_ACCESS_TOKEN", "IG_USER_ID", "CF_ACCOUNT_ID", "CF_API_TOKEN"):
+        if os.getenv(clau):  # treu espais i salts de línia enganxats sense voler
+            os.environ[clau] = os.environ[clau].strip()
     historial = json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
     CARPETA_IMATGES.mkdir(exist_ok=True)
 
