@@ -40,6 +40,7 @@ HISTORIAL = ARREL / "historial.json"
 ESTIL = ARREL / "estil.md"
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
+GEMINI_RESERVA = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-dev"
 CF_MODEL_RESERVA = "@cf/black-forest-labs/flux-1-schnell"
 IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
@@ -200,17 +201,25 @@ def preparar_contingut(feed, historial):
         except Exception as e:
             log(f"Avís: no s'ha pogut baixar una imatge del feed ({e})")
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     cos = {"contents": [{"role": "user", "parts": parts}],
            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9}}
-    for intent in range(3):  # el nivell gratuït pot donar 429 o 503 puntualment
-        r = requests.post(url, json=cos, timeout=120,
-                          headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+    r = None
+    # Si un model està saturat (503) o sense quota (429), es prova el següent.
+    for model in dict.fromkeys([GEMINI_MODEL, *GEMINI_RESERVA]):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for espera in (20, 60, 0):
+            r = requests.post(url, json=cos, timeout=180,
+                              headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+            if r.status_code == 200 or r.status_code not in (429, 500, 503, 504):
+                break
+            if espera:
+                log(f"Gemini {model}: {r.status_code}, reintent en {espera} s")
+                time.sleep(espera)
         if r.status_code == 200:
+            log(f"Text generat amb {model}")
             break
-        log(f"Gemini {r.status_code}, reintent en 30 s")
-        time.sleep(30)
-    else:
+        log(f"Gemini {model} no disponible ({r.status_code}); es prova un altre model")
+    if r is None or r.status_code != 200:
         raise RuntimeError(f"Gemini: {r.status_code} {r.text}")
 
     brut = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
