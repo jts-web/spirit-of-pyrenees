@@ -50,6 +50,9 @@ IG_API_HOST = os.getenv("IG_API_HOST") or "graph.facebook.com"
 IG_HOST = f"https://{IG_API_HOST}/{IG_API_VERSION}"
 PUBLICAR = os.getenv("PUBLICAR", "true").lower() == "true"
 ETIQUETA_IA = (os.getenv("ETIQUETA_IA") or "false").lower() == "true"
+# Ubicació de totes les publicacions: Parc Natural de l'Alt Pirineu
+# (instagram.com/explore/locations/307532054). Variable IG_LOCATION_ID buida = "cap".
+IG_LOCATION_ID = (os.getenv("IG_LOCATION_ID") or "307532054").strip()
 
 
 def log(msg):
@@ -89,13 +92,18 @@ def llegir_feed(n=12):
 
 
 def publicar_instagram(url_imatge, text, alt_text):
-    contenidor = ig_post(
-        f"{os.environ['IG_USER_ID']}/media",
-        image_url=url_imatge,
-        caption=text,
-        alt_text=alt_text,
-        **({"is_ai_generated": "true"} if ETIQUETA_IA else {}),  # etiqueta "Info d'IA"
-    )["id"]
+    camps = dict(image_url=url_imatge, caption=text, alt_text=alt_text)
+    if ETIQUETA_IA:
+        camps["is_ai_generated"] = "true"  # etiqueta "Info d'IA"
+    if IG_LOCATION_ID and IG_LOCATION_ID.lower() != "cap":
+        try:
+            contenidor = ig_post(f"{os.environ['IG_USER_ID']}/media",
+                                 location_id=IG_LOCATION_ID, **camps)["id"]
+        except RuntimeError as e:  # si Instagram rebutja la ubicació, es publica sense
+            log(f"Avís: Instagram no ha acceptat la ubicació ({e}); es publica sense")
+            contenidor = ig_post(f"{os.environ['IG_USER_ID']}/media", **camps)["id"]
+    else:
+        contenidor = ig_post(f"{os.environ['IG_USER_ID']}/media", **camps)["id"]
     log(f"Contenidor creat: {contenidor}")
 
     for _ in range(30):  # espera fins que Instagram ha processat la imatge
