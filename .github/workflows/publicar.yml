@@ -3,8 +3,8 @@ name: Publicar a Instagram
 on:
   # Proposa una publicació dilluns, dimecres i divendres a les 19:30 (hora de Madrid a
   # l'hivern) i espera el teu OK. Per desactivar-ho, posa # davant de les 2 línies:
-  schedule:
-    - cron: "30 18 * * 1,3,5"
+  # schedule:
+  #  - cron: "30 18 * * 1,3,5"
   workflow_dispatch:   # també es pot llançar a mà: Actions > Run workflow
 
 permissions:
