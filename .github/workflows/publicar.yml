@@ -1,18 +1,11 @@
 name: Publicar a Instagram
 
 on:
-  # Ara només s'executa a mà (Actions > Publicar a Instagram > Run workflow).
-  # Per publicar automàticament dilluns, dimecres i divendres a les 19:30
-  # (hora de Madrid a l'hivern), treu els # de les 3 línies següents:
-  # schedule:
-  #   - cron: "30 18 * * 1,3,5"
-  workflow_dispatch:
-    inputs:
-      publicar:
-        description: "Publicar de veritat? (false = només prova)"
-        default: "false"
-        type: choice
-        options: ["true", "false"]
+  # Proposa una publicació dilluns, dimecres i divendres a les 19:30 (hora de Madrid a
+  # l'hivern) i espera el teu OK. Per desactivar-ho, posa # davant de les 2 línies:
+  schedule:
+    - cron: "30 18 * * 1,3,5"
+  workflow_dispatch:   # també es pot llançar a mà: Actions > Run workflow
 
 permissions:
   contents: write
@@ -21,38 +14,60 @@ concurrency:
   group: publicar-instagram
   cancel-in-progress: false
 
+env:
+  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+  CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+  CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+  IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+  IG_USER_ID: ${{ secrets.IG_USER_ID }}
+  GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+  IG_API_HOST: ${{ vars.IG_API_HOST }}
+  ETIQUETA_IA: ${{ vars.ETIQUETA_IA }}
+  IG_LOCATION_ID: ${{ vars.IG_LOCATION_ID }}
+
 jobs:
-  publicar:
+  proposta:
+    name: 1. Preparar proposta
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - run: pip install -r requirements.txt
-
-      - name: Generar i publicar
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          IG_API_HOST: ${{ vars.IG_API_HOST }}
-          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          GH_TOKEN_SECRETS: ${{ secrets.GH_TOKEN_SECRETS }}
-          PUBLICAR: ${{ github.event.inputs.publicar || 'false' }}
+      - name: Fonts per a la vista prèvia (emojis)
+        run: sudo apt-get install -y -qq fonts-noto-color-emoji > /dev/null || true
+      - name: Generar text, imatge i vista prèvia
         run: python publicar.py
-
-      - name: Guardar la imatge com a adjunt de l'execució
+        env:
+          MODE: generar
+      - name: Guardar la proposta com a adjunt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: publicacio
+          name: proposta
           path: |
+            previsualitzacio/*.png
             imatges/*.jpg
-            historial.json
+            pendent.json
           if-no-files-found: ignore
+
+  publicar:
+    name: 2. Publicar (necessita el teu OK)
+    needs: proposta
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: instagram   # aquí GitHub s'atura i espera que aprovis
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # agafa la proposta que s'acaba de desar
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Publicar a Instagram
+        run: python publicar.py
+        env:
+          MODE: publicar
