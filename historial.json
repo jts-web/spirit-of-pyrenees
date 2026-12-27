@@ -25,5 +25,14 @@
     "prompt_imatge": "A vertical 4:5 documentary photograph of two robust Pyrenean mountain horses in a vast high-elevation alpine plateau. Medium-distance shot showing both horses full body; one chestnut horse is grazing with its head down, while the other stands calmly upright in profile, alertly observing the horizon. In the background, rugged rocky mountain peaks fade into soft natural atmospheric haze under a clear late-afternoon sky with warm, low-angled sunlight. Natural muted tones of earthy ochre, dry alpine grass, and subtle granite greys. Shot on Canon EOS R5 with a 70-200mm lens at f/4, natural light, documentary wildlife photography, subtle film grain, true-to-life muted colors, slight natural imperfections, light dust and dried mud on hooves and coat. Anatomically correct horse, four legs, natural proportions, realistic hooves and mane. No saddles, no fencing, no artificial HDR, no text.",
     "imatge": "imatges/20261224-1846.jpg",
     "publicat": false
+  },
+  {
+    "data": "20261227-1833",
+    "tema": "La memòria espacial dels cavalls",
+    "text": "Els cavalls tenen una memòria excel·lent. Recorden durant anys els camins, els punts d'aigua i fins i tot les persones que els han tractat bé 🐎",
+    "alt_text": "Un cavall robust de muntanya de perfil en un prat pirinenc amb llum natural suau.",
+    "prompt_imatge": "Documentary wildlife photography of one robust mountain horse standing calmly in a high Pyrenean meadow, side profile, full body shot, natural proportions, anatomically correct horse, four legs, realistic hooves and mane, soft natural overcast light, muted earth tones, subtle film grain, shot on Canon EOS R5 with a 50mm lens at f/4, vertical 4:5 aspect ratio, no text.",
+    "imatge": "imatges/20261227-1833.jpg",
+    "publicat": false
   }
 ]
