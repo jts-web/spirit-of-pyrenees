@@ -324,7 +324,8 @@ def pujar_al_repositori(fitxers, missatge):
     subprocess.run(["git", "config", "user.email", "bot@users.noreply.github.com"], check=True)
     subprocess.run(["git", "add", *map(str, fitxers)], check=True)
     subprocess.run(["git", "commit", "-q", "-m", missatge], check=True)
-    subprocess.run(["git", "pull", "-q", "--rebase"], check=True)
+    # --autostash: les imatges antigues esborrades només a la còpia de treball no molesten
+    subprocess.run(["git", "pull", "-q", "--rebase", "--autostash"], check=True)
     subprocess.run(["git", "push", "-q"], check=True)
 
 
@@ -379,20 +380,22 @@ def crear_previsualitzacio(fitxer_imatge, text, desti):
     if not chrome:
         log("Avís: no hi ha Chrome per fer la captura de la vista prèvia")
         return None
+    captura = desti.with_suffix(".png")
     subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
                     "--force-device-scale-factor=2", "--window-size=430,1300",
-                    f"--screenshot={desti}", fitxer_html.as_uri()],
+                    f"--screenshot={captura}", fitxer_html.as_uri()],
                    check=True, capture_output=True, timeout=120)
     fitxer_html.unlink()
     # retalla el fons sobrant al voltant del mòbil
-    img = Image.open(desti).convert("RGB")
+    img = Image.open(captura).convert("RGB")
+    captura.unlink()
     fons = Image.new("RGB", img.size, img.getpixel((2, 2)))
     from PIL import ImageChops
     caixa = ImageChops.difference(img, fons).getbbox()
     if caixa:
         img = img.crop((max(caixa[0] - 20, 0), max(caixa[1] - 20, 0),
                         min(caixa[2] + 20, img.width), min(caixa[3] + 20, img.height)))
-    img.save(desti, "PNG")
+    img.save(desti, "JPEG", quality=82)  # JPG: ocupa unes 5 vegades menys que PNG
     return desti
 
 
@@ -417,6 +420,15 @@ def netejar_secrets():
             os.environ[clau] = os.environ[clau].strip()
 
 
+def treure_del_repositori(rutes):
+    """Esborra fitxers del repositori (a GitHub) o només de la carpeta (en local)."""
+    for ruta in rutes:
+        if os.getenv("GITHUB_ACTIONS"):
+            subprocess.run(["git", "rm", "-q", "--ignore-unmatch", str(ruta)], check=False)
+        if ruta.exists():
+            ruta.unlink()
+
+
 def llegir_historial():
     return json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
 
@@ -430,9 +442,23 @@ def generar():
     historial = llegir_historial()
     CARPETA_IMATGES.mkdir(exist_ok=True)
     CARPETA_PREVIES.mkdir(exist_ok=True)
+
+    # Una proposta que encara és pendent vol dir que es va rebutjar (o no es va aprovar):
+    # s'anota com a "rebutjada" (perquè no es repeteixi el tema) i se n'esborra la imatge.
+    if PENDENT.exists():
+        vella = json.loads(PENDENT.read_text(encoding="utf-8"))
+        for h in historial:
+            if h.get("data") == vella.get("data") and not h.get("publicat"):
+                h["estat"] = "rebutjada"
+                h.pop("imatge", None)
+        treure_del_repositori([ARREL / vella["imatge"], PENDENT])
+        log(f"Proposta anterior no aprovada, esborrada: {vella.get('tema')}")
+    # Les vistes prèvies només serveixen per decidir: s'esborren les anteriors.
+    treure_del_repositori([*CARPETA_PREVIES.glob("*.png"), *CARPETA_PREVIES.glob("*.jpg")])
+
     # La descàrrega de GitHub inclou totes les imatges de la carpeta: s'esborren les
     # antigues només d'aquesta còpia de treball (al repositori es mantenen).
-    for antiga in [*CARPETA_IMATGES.glob("*.jpg"), *CARPETA_PREVIES.glob("*.png")]:
+    for antiga in CARPETA_IMATGES.glob("*.jpg"):
         antiga.unlink()
 
     if IG_API_HOST == "graph.instagram.com":  # només els tokens d'Instagram Login caduquen
@@ -450,7 +476,7 @@ def generar():
 
     previa = None
     try:
-        previa = crear_previsualitzacio(fitxer, dades["text"], CARPETA_PREVIES / f"{marca}.png")
+        previa = crear_previsualitzacio(fitxer, dades["text"], CARPETA_PREVIES / f"{marca}.jpg")
     except Exception as e:
         log(f"Avís: no s'ha pogut fer la vista prèvia ({e})")
 
@@ -471,7 +497,8 @@ def generar():
         f'<img src="{imatge_resum}" width="380">\n\n'
         f"**Text:**\n\n> {dades['text']}\n\n"
         "---\n**Per publicar-la:** a dalt d'aquesta pàgina, prem **Review deployments**, "
-        "marca **instagram** i prem **Approve and deploy**. Per descartar-la, prem **Reject**.\n"
+        "marca **instagram** i prem **Approve and deploy**. Per descartar-la, prem **Reject**: "
+        "la imatge s'esborrarà a la propera proposta.\n"
     )
 
 
@@ -491,9 +518,7 @@ def publicar():
         if h.get("data") == entrada["data"]:
             h.update(estat="publicat", publicat=True, media_id=media_id)
     desar_historial(historial)
-    PENDENT.unlink()
-    if os.getenv("GITHUB_ACTIONS"):
-        subprocess.run(["git", "rm", "-q", "--cached", str(PENDENT)], check=False)
+    treure_del_repositori([PENDENT, CARPETA_PREVIES / f"{entrada['data']}.jpg"])
     pujar_al_repositori([HISTORIAL], f"Publicat: {entrada['tema']}")
     resum_github(f"## ✅ Publicat a Instagram: {entrada['tema']}\n")
 
