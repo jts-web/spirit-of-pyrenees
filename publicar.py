@@ -1,23 +1,14 @@
 """
-Spirit of Pyrenees - publicador automàtic d'Instagram.
+Spirit of Pyrenees - publicador d'Instagram amb aprovació.
 
-Cada execució:
-  1. Llegeix les últimes publicacions del compte (textos i imatges) per mantenir
-     la coherència del feed i no repetir temes.
-  2. Demana a Gemini (nivell gratuït) un tema nou, el text en català, el text
-     alternatiu i la descripció de la imatge.
-  3. Genera la imatge amb FLUX a Cloudflare Workers AI (nivell gratuït) o,
-     si no hi ha compte de Cloudflare, amb Pollinations (gratuït, sense clau).
-  4. Desa la imatge al repositori (URL pública) i la publica a Instagram,
-     marcada com a contingut generat amb IA.
+Dos passos (els executa GitHub Actions):
+  MODE=generar  -> llegeix el feed, Gemini escriu el text, FLUX fa la imatge,
+                   es crea una vista prèvia de com quedaria al mòbil i la proposta
+                   queda pendent a pendent.json.
+  MODE=publicar -> només si l'has aprovat a GitHub: publica la proposta pendent.
 
-Variables d'entorn (secrets de GitHub):
-  GEMINI_API_KEY, IG_ACCESS_TOKEN, IG_USER_ID
-  CF_ACCOUNT_ID, CF_API_TOKEN   (recomanats; si falten s'usa Pollinations)
-Opcionals:
-  PUBLICAR=false        -> fa-ho tot menys publicar (mode prova)
-  IMATGE_BASE_URL       -> URL pública on es veu la carpeta imatges/
-  GEMINI_MODEL, CF_IMAGE_MODEL, IG_API_VERSION
+Secrets: GEMINI_API_KEY, IG_ACCESS_TOKEN, IG_USER_ID, CF_ACCOUNT_ID, CF_API_TOKEN
+Variables opcionals: GEMINI_MODEL, IG_API_HOST, ETIQUETA_IA, IG_LOCATION_ID
 """
 
 import base64
@@ -48,7 +39,6 @@ IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
 # graph.instagram.com si la app usa el inicio de sesión de Instagram antiguo.
 IG_API_HOST = os.getenv("IG_API_HOST") or "graph.facebook.com"
 IG_HOST = f"https://{IG_API_HOST}/{IG_API_VERSION}"
-PUBLICAR = os.getenv("PUBLICAR", "true").lower() == "true"
 ETIQUETA_IA = (os.getenv("ETIQUETA_IA") or "false").lower() == "true"
 # Ubicació de totes les publicacions: Parc Natural de l'Alt Pirineu
 # (instagram.com/explore/locations/307532054). Variable IG_LOCATION_ID buida = "cap".
@@ -333,8 +323,9 @@ def pujar_al_repositori(fitxers, missatge):
     subprocess.run(["git", "config", "user.name", "spirit-bot"], check=True)
     subprocess.run(["git", "config", "user.email", "bot@users.noreply.github.com"], check=True)
     subprocess.run(["git", "add", *map(str, fitxers)], check=True)
-    subprocess.run(["git", "commit", "-m", missatge], check=True)
-    subprocess.run(["git", "push"], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", missatge], check=True)
+    subprocess.run(["git", "pull", "-q", "--rebase"], check=True)
+    subprocess.run(["git", "push", "-q"], check=True)
 
 
 def esperar_url(url, intents=12):
@@ -346,20 +337,105 @@ def esperar_url(url, intents=12):
     raise RuntimeError(f"La imatge no és accessible públicament: {url}")
 
 
+# ---------------------------------------------------------------- Vista prèvia
+
+PENDENT = ARREL / "pendent.json"          # proposta que espera el teu OK
+CARPETA_PREVIES = ARREL / "previsualitzacio"
+
+PLANTILLA = """<!DOCTYPE html><html lang="ca"><head><meta charset="utf-8">
+<style>
+body{margin:0;background:#e9e9ee;font-family:-apple-system,"Segoe UI",Roboto,"DejaVu Sans",Arial,sans-serif;padding:20px}
+.phone{width:390px;background:#fff;border-radius:36px;overflow:hidden;border:10px solid #111}
+.top{display:flex;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #efefef;font-size:22px;font-weight:600}
+.head{display:flex;align-items:center;padding:10px 12px;gap:10px}
+.av{width:34px;height:34px;border-radius:50%;padding:2px;background:linear-gradient(45deg,#f9ce34,#ee2a7b,#6228d7)}
+.av div{width:100%;height:100%;border-radius:50%;background:#d8b48f;border:2px solid #fff;box-sizing:border-box;display:flex;align-items:center;justify-content:center;font-size:15px}
+.user{font-weight:600;font-size:14px}.loc{font-size:12px;color:#262626}
+img{width:100%;display:block;aspect-ratio:4/5;object-fit:cover}
+.icons{padding:10px 12px 4px;font-size:22px;letter-spacing:10px}
+.cap{font-size:14px;line-height:1.4;padding:4px 12px 18px;color:#262626;white-space:pre-wrap}
+.cap b{font-weight:600}
+</style></head><body><div class="phone">
+<div class="top"><span>Instagram</span><span>♡ ✉</span></div>
+<div class="head"><div class="av"><div>🐴</div></div><div><div class="user">spiritofpyrenees</div>
+<div class="loc">__LOC__</div></div></div>
+<img src="data:image/jpeg;base64,__IMG__">
+<div class="icons">♡ 💬 ➤</div>
+<div class="cap"><b>spiritofpyrenees</b> __TEXT__</div>
+</div></body></html>"""
+
+
+def crear_previsualitzacio(fitxer_imatge, text, desti):
+    """Fa una captura de com quedaria el post al mòbil (amb el Chrome del servidor)."""
+    import html
+    import shutil
+    loc = "Parc Natural de l'Alt Pirineu" if IG_LOCATION_ID and IG_LOCATION_ID.lower() != "cap" else ""
+    pagina = (PLANTILLA.replace("__LOC__", html.escape(loc))
+              .replace("__TEXT__", html.escape(text))
+              .replace("__IMG__", base64.b64encode(fitxer_imatge.read_bytes()).decode()))
+    fitxer_html = desti.with_suffix(".html")
+    fitxer_html.write_text(pagina, encoding="utf-8")
+    chrome = next((c for c in ("google-chrome", "chromium", "chromium-browser") if shutil.which(c)), None)
+    if not chrome:
+        log("Avís: no hi ha Chrome per fer la captura de la vista prèvia")
+        return None
+    subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+                    "--force-device-scale-factor=2", "--window-size=430,1300",
+                    f"--screenshot={desti}", fitxer_html.as_uri()],
+                   check=True, capture_output=True, timeout=120)
+    fitxer_html.unlink()
+    # retalla el fons sobrant al voltant del mòbil
+    img = Image.open(desti).convert("RGB")
+    fons = Image.new("RGB", img.size, img.getpixel((2, 2)))
+    from PIL import ImageChops
+    caixa = ImageChops.difference(img, fons).getbbox()
+    if caixa:
+        img = img.crop((max(caixa[0] - 20, 0), max(caixa[1] - 20, 0),
+                        min(caixa[2] + 20, img.width), min(caixa[3] + 20, img.height)))
+    img.save(desti, "PNG")
+    return desti
+
+
+def resum_github(text_markdown):
+    """Escriu al resum de l'execució (es veu a GitHub, també des del mòbil)."""
+    if os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(text_markdown + "\n")
+
+
+def url_raw(ruta_relativa):
+    repo = os.environ.get("GITHUB_REPOSITORY", "usuari/spirit-of-pyrenees")
+    branca = os.getenv("GITHUB_REF_NAME", "main")
+    return f"https://raw.githubusercontent.com/{repo}/{branca}/{ruta_relativa}"
+
+
 # ---------------------------------------------------------------- Principal
 
-def main():
+def netejar_secrets():
     for clau in ("GEMINI_API_KEY", "IG_ACCESS_TOKEN", "IG_USER_ID", "CF_ACCOUNT_ID", "CF_API_TOKEN"):
         if os.getenv(clau):  # treu espais i salts de línia enganxats sense voler
             os.environ[clau] = os.environ[clau].strip()
-    historial = json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
+
+
+def llegir_historial():
+    return json.loads(HISTORIAL.read_text(encoding="utf-8")) if HISTORIAL.exists() else []
+
+
+def desar_historial(historial):
+    HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def generar():
+    """Pas 1: prepara la proposta (text + imatge + vista prèvia) i la deixa pendent."""
+    historial = llegir_historial()
     CARPETA_IMATGES.mkdir(exist_ok=True)
+    CARPETA_PREVIES.mkdir(exist_ok=True)
     # La descàrrega de GitHub inclou totes les imatges de la carpeta: s'esborren les
     # antigues només d'aquesta còpia de treball (al repositori es mantenen).
-    for antiga in CARPETA_IMATGES.glob("*.jpg"):
+    for antiga in [*CARPETA_IMATGES.glob("*.jpg"), *CARPETA_PREVIES.glob("*.png")]:
         antiga.unlink()
 
-    if PUBLICAR and IG_API_HOST == "graph.instagram.com":  # solo los tokens de Instagram Login caducan a 60 días
+    if IG_API_HOST == "graph.instagram.com":  # només els tokens d'Instagram Login caduquen
         renovar_token()
     feed = llegir_feed() if os.getenv("IG_ACCESS_TOKEN") else []
     log(f"Publicacions del feed llegides: {len(feed)}")
@@ -372,26 +448,65 @@ def main():
     generar_imatge(dades["prompt_imatge"], fitxer)
     log(f"Imatge generada: {fitxer.name}")
 
+    previa = None
+    try:
+        previa = crear_previsualitzacio(fitxer, dades["text"], CARPETA_PREVIES / f"{marca}.png")
+    except Exception as e:
+        log(f"Avís: no s'ha pogut fer la vista prèvia ({e})")
+
     entrada = {"data": marca, "tema": dades["tema"], "text": dades["text"],
                "alt_text": dades["alt_text"], "prompt_imatge": dades["prompt_imatge"],
-               "imatge": f"imatges/{fitxer.name}", "publicat": False}
+               "imatge": f"imatges/{fitxer.name}", "estat": "pendent", "publicat": False}
     historial.append(entrada)
-    HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
+    desar_historial(historial)
+    PENDENT.write_text(json.dumps(entrada, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    if not PUBLICAR:
-        log("MODE PROVA: no es publica. Text generat:\n\n" + dades["text"])
-        pujar_al_repositori([fitxer, HISTORIAL], f"Prova: {dades['tema']}")
-        return
+    fitxers = [fitxer, HISTORIAL, PENDENT] + ([previa] if previa else [])
+    pujar_al_repositori(fitxers, f"Proposta: {dades['tema']}")
 
-    pujar_al_repositori([fitxer, HISTORIAL], f"Imatge: {dades['tema']}")
+    log("Text proposat:\n\n" + dades["text"])
+    imatge_resum = url_raw(f"previsualitzacio/{previa.name}") if previa else url_raw(entrada["imatge"])
+    resum_github(
+        f"## Proposta per a Instagram: {dades['tema']}\n\n"
+        f'<img src="{imatge_resum}" width="380">\n\n'
+        f"**Text:**\n\n> {dades['text']}\n\n"
+        "---\n**Per publicar-la:** a dalt d'aquesta pàgina, prem **Review deployments**, "
+        "marca **instagram** i prem **Approve and deploy**. Per descartar-la, prem **Reject**.\n"
+    )
+
+
+def publicar():
+    """Pas 2: només s'executa si has aprovat la proposta a GitHub."""
+    if not PENDENT.exists():
+        raise RuntimeError("No hi ha cap proposta pendent de publicar")
+    entrada = json.loads(PENDENT.read_text(encoding="utf-8"))
+    fitxer = ARREL / entrada["imatge"]
     url = url_publica(fitxer)
     esperar_url(url)
-    media_id = publicar_instagram(url, dades["text"], dades["alt_text"])
+    media_id = publicar_instagram(url, entrada["text"], entrada["alt_text"])
     log(f"Publicat a Instagram: {media_id}")
 
-    entrada.update(publicat=True, media_id=media_id)
-    HISTORIAL.write_text(json.dumps(historial, ensure_ascii=False, indent=2), encoding="utf-8")
-    pujar_al_repositori([HISTORIAL], f"Publicat: {dades['tema']}")
+    historial = llegir_historial()
+    for h in historial:
+        if h.get("data") == entrada["data"]:
+            h.update(estat="publicat", publicat=True, media_id=media_id)
+    desar_historial(historial)
+    PENDENT.unlink()
+    if os.getenv("GITHUB_ACTIONS"):
+        subprocess.run(["git", "rm", "-q", "--cached", str(PENDENT)], check=False)
+    pujar_al_repositori([HISTORIAL], f"Publicat: {entrada['tema']}")
+    resum_github(f"## ✅ Publicat a Instagram: {entrada['tema']}\n")
+
+
+def main():
+    netejar_secrets()
+    mode = (os.getenv("MODE") or "generar").lower()
+    if mode == "generar":
+        generar()
+    elif mode == "publicar":
+        publicar()
+    else:
+        raise RuntimeError(f"MODE desconegut: {mode}")
 
 
 if __name__ == "__main__":
