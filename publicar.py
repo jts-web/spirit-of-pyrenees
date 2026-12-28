@@ -32,8 +32,10 @@ ESTIL = ARREL / "estil.md"
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-flash-latest"
 GEMINI_RESERVA = ["gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
-CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-dev"
-CF_MODEL_RESERVA = "@cf/black-forest-labs/flux-1-schnell"
+# Cost aproximat per imatge (quota gratuïta: 10.000 neurones/dia, es renova a les 00:00 UTC):
+#   flux-2-klein-9b ~1.400 · flux-2-klein-4b ~150 · flux-1-schnell ~100 · flux-2-dev ~5.250
+CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-klein-9b"
+CF_MODELS_RESERVA = ["@cf/black-forest-labs/flux-2-klein-4b", "@cf/black-forest-labs/flux-1-schnell"]
 IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
 # graph.facebook.com para el inicio de sesión unificado (por defecto);
 # graph.instagram.com si la app usa el inicio de sesión de Instagram antiguo.
@@ -275,28 +277,45 @@ def generar_imatge(prompt, desti):
     return desti
 
 
+class QuotaEsgotada(RuntimeError):
+    pass
+
+
 def imatge_cloudflare(prompt):
     base = f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID'].strip()}/ai/run/"
     cap = {"Authorization": f"Bearer {os.environ['CF_API_TOKEN'].strip()}"}
 
     def extreu(r):
+        if r.status_code == 429 or "daily free allocation" in str(r.text):
+            raise QuotaEsgotada(
+                "S'ha acabat la quota gratuïta diària de Cloudflare per a imatges. "
+                "Es renova cada dia a la 01:00 (hora de Madrid a l'hivern): torna-ho a provar després.")
         if r.status_code != 200:
-            raise RuntimeError(f"{r.status_code} {r.text[:300]}")
+            raise RuntimeError(f"{r.status_code} {str(r.text)[:300]}")
         if r.headers.get("content-type", "").startswith("image"):
             return r.content
         dades = r.json()
         return base64.b64decode((dades.get("result") or dades)["image"])
 
-    try:  # FLUX.2: millor anatomia i realisme; rep les dades en multipart
-        camps = {"prompt": prompt, "width": "1024", "height": "1280", "steps": "28"}
-        r = requests.post(base + CF_IMAGE_MODEL, headers=cap, timeout=300,
-                          files={k: (None, v) for k, v in camps.items()})
-        return extreu(r)
-    except Exception as e:
-        log(f"Avís: {CF_IMAGE_MODEL} ha fallat ({e}); s'usa {CF_MODEL_RESERVA}")
-    r = requests.post(base + CF_MODEL_RESERVA, headers=cap, timeout=180,
-                      json={"prompt": prompt, "steps": 8})
-    return extreu(r)
+    for model in dict.fromkeys([CF_IMAGE_MODEL, *CF_MODELS_RESERVA]):
+        try:
+            if "flux-2" in model:  # FLUX.2: rep les dades en multipart
+                camps = {"prompt": prompt, "width": "1024", "height": "1280"}
+                if "flux-2-dev" in model:
+                    camps["steps"] = "28"
+                r = requests.post(base + model, headers=cap, timeout=300,
+                                  files={k: (None, v) for k, v in camps.items()})
+            else:
+                r = requests.post(base + model, headers=cap, timeout=180,
+                                  json={"prompt": prompt, "steps": 8})
+            dades = extreu(r)
+            log(f"Imatge feta amb {model.split('/')[-1]}")
+            return dades
+        except QuotaEsgotada:
+            raise  # la quota és la mateixa per a tots els models: no cal provar-ne d'altres
+        except Exception as e:
+            log(f"Avís: {model.split('/')[-1]} ha fallat ({str(e)[:200]}); es prova un altre model")
+    raise RuntimeError("Cap model d'imatge de Cloudflare ha funcionat")
 
 
 def acabat_fotografic(img):
