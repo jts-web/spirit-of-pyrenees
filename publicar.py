@@ -187,7 +187,7 @@ def preparar_contingut(feed, historial):
     textos = "\n---\n".join((p.get("caption") or "")[:600] for p in feed[:6]) or "(cap)"
 
     parts = [{"text": INSTRUCCIONS.format(estil=estil, temes=temes, textos=textos)}]
-    for p in feed[:4]:  # imatges recents perquè Gemini en vegi l'estil
+    for p in feed[:2]:  # imatges recents perquè Gemini en vegi l'estil
         url = p.get("media_url") or p.get("thumbnail_url")
         if not url:
             continue
@@ -201,24 +201,32 @@ def preparar_contingut(feed, historial):
 
     cos = {"contents": [{"role": "user", "parts": parts}],
            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.9}}
-    r = None
-    # Si un model està saturat (503) o sense quota (429), es prova el següent.
+    # Si un model està saturat (503), sense quota (429) o no respon a temps, es prova
+    # el següent. Cada model té 2 intents curts perquè el total no s'allargui massa.
+    r, darrer_error = None, ""
     for model in dict.fromkeys([GEMINI_MODEL, *GEMINI_RESERVA]):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        for espera in (20, 60, 0):
-            r = requests.post(url, json=cos, timeout=180,
-                              headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-            if r.status_code == 200 or r.status_code not in (429, 500, 503, 504):
+        for intent in range(2):
+            try:
+                r = requests.post(url, json=cos, timeout=90,
+                                  headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+                darrer_error = f"{r.status_code} {str(r.text)[:300]}"
+            except requests.RequestException as e:  # temps esgotat o connexió tallada
+                r, darrer_error = None, f"sense resposta ({type(e).__name__})"
+            if r is not None and r.status_code == 200:
                 break
-            if espera:
-                log(f"Gemini {model}: {r.status_code}, reintent en {espera} s")
-                time.sleep(espera)
-        if r.status_code == 200:
+            if r is not None and r.status_code not in (429, 500, 503, 504):
+                break  # error que no s'arregla reintentant (p. ex. model inexistent)
+            if intent == 0:
+                log(f"Gemini {model}: {darrer_error[:60]}, reintent en 15 s")
+                time.sleep(15)
+        if r is not None and r.status_code == 200:
             log(f"Text generat amb {model}")
             break
-        log(f"Gemini {model} no disponible ({r.status_code}); es prova un altre model")
-    if r is None or r.status_code != 200:
-        raise RuntimeError(f"Gemini: {r.status_code} {r.text}")
+        log(f"Gemini {model} no disponible ({darrer_error[:60]}); es prova un altre model")
+    else:
+        raise RuntimeError(f"Cap model de Gemini disponible ara mateix. Torna-ho a provar "
+                           f"més tard. Darrer error: {darrer_error}")
 
     brut = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
     coincidencia = re.search(r"\{.*\}", brut, re.S)
