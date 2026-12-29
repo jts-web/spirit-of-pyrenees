@@ -41,7 +41,16 @@
     "text": "La visió lateral dels cavalls els permet vigilar gairebé tot el territori sense moure el cap. 🏔️",
     "alt_text": "Tres cavalls de muntanya pasturant tranquil·lanment en un prat d'alta muntanya sota un cel blau.",
     "prompt_imatge": "Vertical 4:5 format. Documentary wildlife photography of three robust mountain horses grazing peacefully in a vast high-altitude meadow in the Pyrenees. Natural afternoon warm sunlight, subtle film grain, muted earthy tones, realistic textures. Shot on Canon EOS R5 with a 50mm lens at f/5.6, anatomically correct horse, four legs, natural proportions, realistic hooves and mane, distant wide landscape composition.",
-    "imatge": "imatges/20261229-0726.jpg",
+    "estat": "rebutjada",
+    "publicat": false
+  },
+  {
+    "data": "20261229-0813",
+    "tema": "El descans dels cavalls de muntanya",
+    "text": "Sabies que els cavalls poden dormir de peu? Gràcies al seu sistema de subjecció a les potes, inverteixen poca energia per mantenir-se estables mentre descansen a la prada. 🐎",
+    "alt_text": "Tres cavalls de muntanya pasturant tranquil·lanment en un prat alpí sota un cel blau, amb cims pirinencs al fons.",
+    "prompt_imatge": "Vertical 4:5 aspect ratio, documentary nature photography, a small group of three robust mountain horses standing peacefully in a high altitude Pyrenean meadow, earthy tones and muted greens, warm golden hour sunlight, distant rugged mountain peaks under a clear blue sky, shot on Canon EOS R5 with a 50mm lens at f/5.6, natural light, subtle film grain, true-to-life colors, anatomically correct horses, four legs each, natural proportions, realistic hooves and mane.",
+    "imatge": "imatges/20261229-0813.jpg",
     "estat": "pendent",
     "publicat": false
   }
