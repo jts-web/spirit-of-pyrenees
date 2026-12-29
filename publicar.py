@@ -41,10 +41,11 @@ IG_API_VERSION = os.getenv("IG_API_VERSION", "v25.0")
 # graph.instagram.com si la app usa el inicio de sesión de Instagram antiguo.
 IG_API_HOST = os.getenv("IG_API_HOST") or "graph.facebook.com"
 IG_HOST = f"https://{IG_API_HOST}/{IG_API_VERSION}"
-ETIQUETA_IA = (os.getenv("ETIQUETA_IA") or "false").lower() == "true"
-# Ubicació de totes les publicacions: Parc Natural de l'Alt Pirineu
-# (instagram.com/explore/locations/307532054). Variable IG_LOCATION_ID buida = "cap".
-IG_LOCATION_ID = (os.getenv("IG_LOCATION_ID") or "307532054").strip()
+# Etiqueta oficial "Info d'IA" d'Instagram (surt sota el nom del compte). Variable ETIQUETA_IA=false per treure-la.
+ETIQUETA_IA = (os.getenv("ETIQUETA_IA") or "true").lower() == "true"
+# Sense ubicació per defecte. Per posar-ne una, variable IG_LOCATION_ID amb el número del lloc
+# (p. ex. 307532054 = Parc Natural de l'Alt Pirineu; Instagram el va rebutjar amb aquest token).
+IG_LOCATION_ID = (os.getenv("IG_LOCATION_ID") or "cap").strip()
 
 
 def log(msg):
@@ -397,7 +398,7 @@ def crear_previsualitzacio(fitxer_imatge, text, desti):
     """Fa una captura de com quedaria el post al mòbil (amb el Chrome del servidor)."""
     import html
     import shutil
-    loc = "Parc Natural de l'Alt Pirineu" if IG_LOCATION_ID and IG_LOCATION_ID.lower() != "cap" else ""
+    loc = "Info d'IA" if ETIQUETA_IA else ""  # on Instagram mostra l'etiqueta
     pagina = (PLANTILLA.replace("__LOC__", html.escape(loc))
               .replace("__TEXT__", html.escape(text))
               .replace("__IMG__", base64.b64encode(fitxer_imatge.read_bytes()).decode()))
